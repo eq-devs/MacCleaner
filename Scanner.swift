@@ -9,19 +9,25 @@ struct Row: Identifiable {
     var on: Bool
     let clean: () -> Void
     var order = 0
+    var suggested = false       // selected by default
+    var auto = false            // safe for the daily clean
+    var paths: [String] = []
 }
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
 let dev = home + "/Library/Developer"
+let temp = URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().path
+
+// These can return rows marked auto, which the daily clean uses.
+let autoScanners: [() -> [Row]] = [buildRows, gradleRows, derivedRows, tempRow]
 
 // Each scanner is read-only. It measures, and returns rows (empty if nothing to clean).
 // Rows show in this order, and clean in this order.
-let scanners: [() -> [Row]] = [
-    {
-        pathRow("derived", "Xcode build cache", "DerivedData. Rebuilt on the next build.",
-                on: true, children(dev + "/Xcode/DerivedData"))
-    },
+let scanners: [() -> [Row]] = autoScanners + [
+    systemImageRow,
     runtimeRows,
+    oldStyleRuntimeRows,
+    simulatorDataRows,
     unavailableSimRow,
     {
         pathRow("devicesupport", "iPhone debug files", "iOS DeviceSupport. Xcode remakes them when you plug in an iPhone (a few minutes).",
@@ -31,13 +37,7 @@ let scanners: [() -> [Row]] = [
         pathRow("xctest", "Xcode test simulator copies", "XCTestDevices.",
                 on: true, children(dev + "/XCTestDevices"))
     },
-    {
-        pathRow("gradle", "Gradle cache and old versions", "The next Android build downloads again and is slow once.",
-                on: false, [home + "/.gradle/caches", home + "/.gradle/wrapper/dists"],
-                before: { sh(["/usr/bin/pkill", "-f", "GradleDaemon"]) })
-    },
     oldNdkRow,
-    flutterBuildRow,
     {
         pathRow("dartserver", "Dart analysis cache", "~/.dartServer. Close your IDE first.",
                 on: true, [home + "/.dartServer"])
@@ -63,6 +63,7 @@ let scanners: [() -> [Row]] = [
                 on: false, children(home + "/Library/Caches").filter { !$0.hasSuffix("/CocoaPods") })
     },
     brewRow,
+    trashRow,
 ]
 
 // MARK: - Scanners that need more than a path list
@@ -102,20 +103,6 @@ func oldNdkRow() -> [Row] {
     return pathRow("ndk", "Old Android NDK (\(old.count))", "Keeps \(keep).", on: false, old)
 }
 
-// Same as running flutter clean in every Flutter project on the Desktop.
-func flutterBuildRow() -> [Row] {
-    let out = sh(["/usr/bin/find", home + "/Desktop",
-                  "(", "-name", "node_modules", "-o", "-name", ".dart_tool", "-o", "-name", "build",
-                  "-o", "-name", "Pods", "-o", "-name", ".git", ")", "-prune",
-                  "-o", "-name", "pubspec.yaml", "-print"])
-    let dirs = out.split(separator: "\n").flatMap { f -> [String] in
-        let project = (String(f) as NSString).deletingLastPathComponent
-        return [project + "/build", project + "/.dart_tool"]
-    }.filter { FileManager.default.fileExists(atPath: $0) }
-    return pathRow("flutter", "Flutter build folders on Desktop (\(dirs.count))",
-                   "build and .dart_tool. Rebuilt on the next run.", on: true, dirs)
-}
-
 func brewRow() -> [Row] {
     guard let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].first(where: FileManager.default.fileExists) else { return [] }
     let out = sh([brew, "cleanup", "--prune=all", "-n"])
@@ -129,11 +116,12 @@ func brewRow() -> [Row] {
 
 // MARK: - Helpers
 
-func pathRow(_ id: String, _ title: String, _ note: String, on: Bool, _ paths: [String],
+func pathRow(_ id: String, _ title: String, _ note: String, on: Bool, auto: Bool = false, _ paths: [String],
              before: @escaping () -> Void = {}) -> [Row] {
     let bytes = size(paths)
     guard bytes > 1 << 20 else { return [] }
-    return [Row(id: id, title: title, note: note, bytes: bytes, on: on, clean: { before(); remove(paths) })]
+    return [Row(id: id, title: title, note: note, bytes: bytes, on: on, clean: { before(); remove(paths) },
+                auto: auto, paths: paths)]
 }
 
 func children(_ dir: String) -> [String] {
@@ -148,9 +136,9 @@ func size(_ paths: [String]) -> Int64 {
     return (Int64(total.split(separator: "\t").first ?? "") ?? 0) * 1024
 }
 
-// Only ever deletes inside the home folder.
+// Only ever deletes inside the home folder and this user's temp folder.
 func remove(_ paths: [String]) {
-    let safe = paths.filter { $0.hasPrefix(home + "/") && !$0.contains("/../") }
+    let safe = paths.filter { ($0.hasPrefix(home + "/") || $0.hasPrefix(temp + "/")) && !$0.contains("/../") }
     if !safe.isEmpty { sh(["/bin/rm", "-rf", "--"] + safe) }
 }
 
@@ -159,7 +147,9 @@ func json(_ args: [String]) -> Any? {
 }
 
 @discardableResult
-func sh(_ args: [String]) -> String {
+func sh(_ args: [String]) -> String { run(args).out }
+
+func run(_ args: [String]) -> (out: String, status: Int32) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: args[0])
     p.arguments = Array(args.dropFirst())
@@ -168,8 +158,8 @@ func sh(_ args: [String]) -> String {
     let out = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
-    guard (try? p.run()) != nil else { return "" }
+    guard (try? p.run()) != nil else { return ("", -1) }
     let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
-    return String(decoding: data, as: UTF8.self)
+    return (String(decoding: data, as: UTF8.self), p.terminationStatus)
 }
