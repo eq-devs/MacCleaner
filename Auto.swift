@@ -57,6 +57,9 @@ enum Auto {
     }
 }
 
+// Short on purpose: 29 GB, 4.7 GB, 395 MB.
 func gb(_ bytes: Int64) -> String {
-    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    let b = Double(bytes)
+    if b < 999.5e6 { return String(format: "%.0f MB", b / 1e6) }
+    return String(format: b < 9.95e9 ? "%.1f GB" : "%.0f GB", b / 1e9)
 }

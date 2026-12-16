@@ -1,182 +1,300 @@
 import SwiftUI
 
-@MainActor
+enum Theme {
+    static let pink = Color(red: 1.00, green: 0.42, blue: 0.74)
+    static let night = Color(red: 0.10, green: 0.07, blue: 0.21)
+    static let dim = Color.white.opacity(0.62)
+    static let move = Animation.spring(duration: 0.5, bounce: 0.16)
+    static let quick = Animation.spring(duration: 0.28, bounce: 0.2)
+}
+
 struct ContentView: View {
     @StateObject private var cleaner: Cleaner
-    @State private var area: Area?       // nil is the Smart Clean page
     @State private var confirm = false
-    @State private var daily = Auto.isOn
+    @State private var burst = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(cleaner: @autoclosure @escaping @MainActor () -> Cleaner = Cleaner(), area: Area? = nil) {
+    @MainActor init(cleaner: @autoclosure @escaping @MainActor () -> Cleaner = Cleaner()) {
         _cleaner = StateObject(wrappedValue: cleaner())
-        _area = State(initialValue: area)
     }
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar
-            page.frame(maxWidth: .infinity, maxHeight: .infinity)
+            Sidebar(cleaner: cleaner)
+            GeometryReader { stage(in: $0.size) }
         }
-        .background(Backdrop(tint: area?.color ?? Theme.pink))
+        .background(backdrop)
         .ignoresSafeArea()
-        .frame(minWidth: 940, minHeight: 640)
+        .frame(minWidth: 860, minHeight: 600)
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: area)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: cleaner.phase)
+        .animation(Theme.move, value: cleaner.area)
+        .animation(Theme.move, value: cleaner.phase)
+        .animation(Theme.move, value: cleaner.progress)
+        .animation(Theme.move, value: cleaner.selected(in: nil).sum)
+        .transaction { if reduceMotion { $0.animation = nil } }
         .task { if cleaner.phase == .idle { await cleaner.scan() } }
-        .confirmationDialog("Delete \(gb(cleaner.sum(cleaner.selected(in: area))))?", isPresented: $confirm) {
-            Button("Delete", role: .destructive) {
-                let picked = area
-                Task { await cleaner.clean(picked) }
-            }
-        } message: { Text(warning) }
-    }
-
-    private var warning: String {
-        let erased = cleaner.selected(in: area).filter { $0.care == .erases }.map(\.title)
-        let start = "This can't be undone."
-        return erased.isEmpty ? start + " These files are rebuilt or downloaded again when needed."
-            : start + " You will lose the data in: " + erased.joined(separator: ", ") + "."
-    }
-
-    private func go(_ to: Area?) {
-        area = to
-        cleaner.showResults()
-    }
-
-    // MARK: Sidebar
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            SidebarItem(title: "Smart Clean", icon: "sparkles", color: Theme.pink, size: nil, on: area == nil) { go(nil) }
-                .padding(.bottom, 14)
-            ForEach(Area.allCases) { a in
-                let bytes = cleaner.sum(cleaner.rows(in: a))
-                SidebarItem(title: a.rawValue, icon: a.icon, color: a.color,
-                            size: bytes > 0 ? gb(bytes) : nil, on: area == a) { go(a) }
-            }
-            Spacer()
-            dailyCard
-            diskCard
+        .onChange(of: cleaner.phase) { _, phase in if phase == .done { celebrate() } }
+        .confirmationDialog("Delete \(gb(cleaner.selected(in: cleaner.area).sum))?", isPresented: $confirm) {
+            Button("Delete", role: .destructive) { Task { await cleaner.clean() } }
+        } message: {
+            let lost = cleaner.selected(in: cleaner.area).filter(\.erases).map(\.title)
+            Text(lost.isEmpty ? "You can't undo this." : "You will lose the data in \(lost.joined(separator: ", ")).")
         }
-        .disabled(cleaner.phase == .cleaning)
-        .padding(.horizontal, 12)
-        .padding(.top, 52)
-        .padding(.bottom, 14)
-        .frame(width: 224)
-        .background(.black.opacity(0.22))
     }
 
-    private var dailyCard: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Toggle(isOn: $daily) {
-                Text("Daily clean").font(.callout.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading)
+    // The glow takes the color of the open category.
+    private var backdrop: some View {
+        ZStack {
+            Theme.night
+            RadialGradient(colors: [(cleaner.area?.color ?? Theme.pink).opacity(0.26), .clear],
+                           center: .init(x: 0.6, y: 0.4), startRadius: 0, endRadius: 560)
+        }
+    }
+
+    private func celebrate() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        guard !reduceMotion, cleaner.freed > 0 else { return }
+        burst = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            burst = false
+        }
+    }
+
+    // MARK: Stage
+
+    private func stage(in space: CGSize) -> some View {
+        let big = cleaner.area == nil
+        let side = big ? min(space.height * 0.46, 320) : 52
+        let center = big ? CGPoint(x: space.width / 2, y: space.height * 0.41) : CGPoint(x: 58, y: 70)
+        return ZStack {
+            if let area = cleaner.area {
+                AreaPage(area: area, cleaner: cleaner) { confirm = true }
+                    .id(area)
+                    .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.easeOut(duration: 0.05))))
+            } else {
+                below.position(x: center.x, y: center.y + side / 2 + 86)
+                    .transition(.opacity.combined(with: .offset(y: 24)))
+            }
+            ring(side: side, big: big).position(center)
+        }
+        .overlay(alignment: .topTrailing) {
+            if big, cleaner.phase == .ready {
+                Button { Task { await cleaner.scan() } } label: {
+                    Image(systemName: "arrow.clockwise").font(.title3.weight(.semibold)).frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(Press()).foregroundStyle(Theme.dim).keyboardShortcut("r")
+                .help("Scan again").accessibilityLabel("Scan again")
+                .padding(14).transition(.opacity)
+            }
+        }
+    }
+
+    private func ring(side: CGFloat, big: Bool) -> some View {
+        let picked = cleaner.selected(in: cleaner.area).sum
+        let dust = Area.allCases.filter { a in cleaner.batch.contains { $0.area == a } }.map(\.color)
+        return ZStack {
+            if cleaner.phase == .cleaning, !reduceMotion, !dust.isEmpty { Dust(colors: dust, burst: false, side: side).transition(.opacity) }
+            if burst, !dust.isEmpty { Dust(colors: dust + [.white], burst: true, side: side) }
+            Ring(shares: shares, extent: extent(picked), closed: cleaner.phase == .done,
+                 sweeping: cleaner.phase == .scanning, side: side)
+            Group {
+                if cleaner.phase == .ready, big, picked == 0 {
+                    Image(systemName: "checkmark").font(.system(size: 92, weight: .bold)).transition(.scale(scale: 0.5).combined(with: .opacity))
+                } else {
+                    BigNumber(bytes: number(picked), note: cleaner.phase == .done ? " cleaned" : "").transition(.opacity)
+                }
+            }
+            .scaleEffect(side / 320).opacity(big ? 1 : 0)
+            if let area = cleaner.area {
+                Image(systemName: area.icon).font(.system(size: 18, weight: .semibold)).foregroundStyle(area.color)
+                    .transition(.opacity.combined(with: .scale(scale: 0.4)))
+            }
+        }
+        // The dust is larger than the ring and must not push anything away.
+        .frame(width: side, height: side)
+    }
+
+    private var shares: [Area: Double] {
+        let rows = cleaner.phase == .cleaning || cleaner.phase == .done ? cleaner.batch : cleaner.selected(in: cleaner.area)
+        return rows.reduce(into: [:]) { $0[$1.area, default: 0] += Double($1.bytes) }
+    }
+
+    private func extent(_ picked: Int64) -> Double {
+        switch cleaner.phase {
+        case .idle, .done: return 0
+        case .cleaning: return 1 - cleaner.progress
+        case .scanning where cleaner.area == nil: return cleaner.progress
+        case .scanning, .ready:
+            guard let area = cleaner.area else { return picked > 0 ? 1 : 0 }
+            return Double(picked) / Double(max(cleaner.rows(in: area).sum, 1))
+        }
+    }
+
+    private func number(_ picked: Int64) -> Int64 {
+        switch cleaner.phase {
+        case .cleaning: Int64(Double(cleaner.batch.sum) * (1 - cleaner.progress))
+        case .done: cleaner.freed
+        default: picked
+        }
+    }
+
+    // MARK: Under the ring
+
+    private var below: some View {
+        VStack(spacing: 22) {
+            switch cleaner.phase {
+            case .idle, .scanning:
+                Text("Scanning").font(.title3).foregroundStyle(Theme.dim)
+            case .ready:
+                let picked = cleaner.selected(in: nil)
+                if picked.isEmpty {
+                    Text(cleaner.rows.contains(where: \.suggested) ? "Nothing selected" : "All clean").font(.title3).foregroundStyle(Theme.dim)
+                } else {
+                    Button("Clean") { confirm = true }.buttonStyle(MainButton()).keyboardShortcut(.defaultAction)
+                        .transition(.scale(scale: 0.4).combined(with: .opacity).combined(with: .offset(y: -70)))
+                    parts(picked)
+                }
+            case .cleaning:
+                Text(cleaner.current).font(.title3).foregroundStyle(Theme.dim).lineLimit(1)
+                    .id(cleaner.current).transition(.opacity)
+            case .done:
+                VStack(spacing: 6) {
+                    Text("\(gb(cleaner.free)) free").font(.title2.weight(.semibold))
+                    if !cleaner.left.isEmpty {
+                        Text("Still in use: \(cleaner.left.joined(separator: ", "))").foregroundStyle(Area.simulators.color)
+                    }
+                }
+                Button("Done") { cleaner.go(nil) }.buttonStyle(MainButton()).keyboardShortcut(.defaultAction)
+            }
+        }
+        .frame(width: 560, height: 120, alignment: .top)
+    }
+
+    private func parts(_ picked: [Row]) -> some View {
+        HStack(spacing: 22) {
+            ForEach(Area.allCases) { area in
+                let bytes = picked.filter { $0.area == area }.sum
+                if bytes > 0 {
+                    Button { cleaner.go(area) } label: {
+                        HStack(spacing: 7) {
+                            Circle().fill(area.color).frame(width: 8, height: 8)
+                            Text(area.rawValue)
+                            Text(gb(bytes)).foregroundStyle(Theme.dim).monospacedDigit()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(Press())
+                }
+            }
+        }
+        .fixedSize()
+    }
+}
+
+struct BigNumber: View {
+    let bytes: Int64
+    let note: String
+    var body: some View {
+        let words = gb(bytes).split(separator: " ")
+        VStack(spacing: -4) {
+            Text(words[0]).font(.system(size: 88, weight: .bold, design: .rounded)).monospacedDigit()
+                .contentTransition(.numericText(value: Double(bytes)))
+            Text(words[1] + note).font(.system(size: 24, weight: .medium, design: .rounded)).foregroundStyle(Theme.dim)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Sidebar
+
+struct Sidebar: View {
+    @ObservedObject var cleaner: Cleaner
+    @State private var daily = Auto.isOn
+    @Namespace private var space
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            item(nil, "Smart Clean", "sparkles", Theme.pink).padding(.bottom, 12)
+            ForEach(Area.allCases) { item($0, $0.rawValue, $0.icon, $0.color) }
+            Spacer()
+            dailySwitch.padding(.bottom, 18)
+            disk
+        }
+        .padding(.horizontal, 12).padding(.top, 50).padding(.bottom, 20)
+        .frame(width: 212)
+        .background(.black.opacity(0.2))
+    }
+
+    private func item(_ area: Area?, _ title: String, _ icon: String, _ color: Color) -> some View {
+        let bytes = area.map { cleaner.rows(in: $0).sum } ?? 0
+        let on = cleaner.area == area
+        return Button { cleaner.go(area) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.system(size: 14, weight: .semibold)).foregroundStyle(color).frame(width: 22)
+                Text(title).fontWeight(on ? .semibold : .regular)
+                Spacer(minLength: 4)
+                if bytes > 0 {
+                    Text(gb(bytes)).font(.callout).monospacedDigit().foregroundStyle(Theme.dim)
+                        .contentTransition(.numericText(value: Double(bytes))).transition(.opacity)
+                }
+            }
+            .padding(.horizontal, 8).frame(height: 36)
+            .background {
+                if on {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(0.13))
+                        .matchedGeometryEffect(id: "selection", in: space)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(Press())
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private var dailySwitch: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Toggle(isOn: $daily.animation(Theme.quick)) {
+                Text("Daily clean").frame(maxWidth: .infinity, alignment: .leading)
             }
             .toggleStyle(.switch).controlSize(.small).tint(Theme.pink)
-            .onChange(of: daily) { _, on in
-                guard Auto.isOn != on else { return }
-                Auto.set(on)
+            if daily {
+                Text("Old files, at 13:00").font(.caption).foregroundStyle(Theme.dim)
+                    .transition(.opacity.combined(with: .offset(y: -8)))
+            }
+        }
+        .padding(.horizontal, 8)
+        .help("Removes old files every day at 13:00")
+        .onChange(of: daily) { _, on in
+            guard Auto.isOn != on else { return }
+            Task {
+                await offMain { Auto.set(on) }
                 daily = Auto.isOn
             }
-            Text("Old files only, every day at 13:00").font(.caption).foregroundStyle(Theme.dim)
         }
-        .padding(12).card()
     }
 
-    private var diskCard: some View {
+    // The pink end is what you selected.
+    private var disk: some View {
         let total = Double(max(cleaner.total, 1))
         let used = Double(max(cleaner.total - cleaner.free, 0)) / total
-        let picked = cleaner.phase == .ready ? cleaner.sum(cleaner.selected(in: nil)) : 0
-        let gain = min(Double(picked) / total, used)
-        return VStack(alignment: .leading, spacing: 7) {
-            Text("\(gb(cleaner.free)) free").font(.callout.weight(.semibold))
+        let picked = cleaner.phase == .ready ? Double(cleaner.selected(in: cleaner.area).sum) / total : 0
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("\(gb(cleaner.free)) free").monospacedDigit().contentTransition(.numericText(value: Double(cleaner.free)))
             GeometryReader { g in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.14))
                     Capsule().fill(Theme.pink).frame(width: g.size.width * used)
-                    Capsule().fill(.white.opacity(0.75)).frame(width: g.size.width * (used - gain))
+                    Capsule().fill(.white.opacity(0.8)).frame(width: g.size.width * max(used - picked, 0))
                 }
             }
-            .frame(height: 6)
-            Text(gain > 0 ? "Pink is what you selected" : "of \(gb(cleaner.total))")
-                .font(.caption).foregroundStyle(Theme.dim)
+            .frame(height: 5)
         }
-        .padding(12).card()
+        .padding(.horizontal, 8)
         .accessibilityElement(children: .combine)
-    }
-
-    // MARK: Pages
-
-    @ViewBuilder private var page: some View {
-        switch cleaner.phase {
-        case .idle, .scanning: working("Scanning your Mac", "Looking for files you no longer use. Nothing is deleted.")
-        case .cleaning: working("Cleaning", cleaner.current)
-        case .done: donePage
-        case .ready:
-            if let area { AreaPage(area: area, cleaner: cleaner, clean: { confirm = true }) } else { smartPage }
-        }
-    }
-
-    private func working(_ title: String, _ note: String) -> some View {
-        VStack(spacing: 34) {
-            Ring(parts: [(cleaner.progress, Theme.pink)]) {
-                Text("\(Int(cleaner.progress * 100))%").font(.system(size: 46, weight: .bold, design: .rounded))
-                    .monospacedDigit().contentTransition(.numericText())
-            }
-            .animation(.smooth, value: cleaner.progress)
-            VStack(spacing: 8) {
-                Text(title).font(.system(size: 26, weight: .bold))
-                Text(note).foregroundStyle(Theme.dim)
-            }
-        }
-    }
-
-    private var smartPage: some View {
-        let bytes = cleaner.sum(cleaner.selected(in: nil))
-        return VStack(spacing: 0) {
-            VStack(spacing: 6) {
-                Text(bytes > 0 ? "Ready to clean" : "Nothing selected").font(.system(size: 28, weight: .bold))
-                Text(bytes > 0 ? "Old files you can safely remove are selected for you." : "Open a category to choose more.").foregroundStyle(Theme.dim)
-            }
-            .padding(.top, 44)
-            Spacer(minLength: 16)
-            Ring(parts: Area.allCases.map { a in
-                (Double(cleaner.sum(cleaner.rows(in: a).filter(\.on))) / Double(max(bytes, 1)), a.color)
-            }) { SizeLabel(bytes: bytes, note: "selected") }
-            Spacer(minLength: 16)
-            HStack(spacing: 10) {
-                ForEach(Area.allCases) { a in
-                    AreaCard(area: a, rows: cleaner.rows(in: a)) { area = a }
-                }
-            }
-            HStack(spacing: 14) {
-                Button("Scan again") { Task { await cleaner.scan() } }.buttonStyle(SoftButton())
-                Button("Clean \(gb(bytes))") { confirm = true }
-                    .buttonStyle(MainButton()).keyboardShortcut(.defaultAction).disabled(bytes == 0)
-            }
-            .padding(.vertical, 24)
-        }
-        .padding(.horizontal, 28)
-    }
-
-    private var donePage: some View {
-        VStack(spacing: 30) {
-            Ring(parts: [(1, Area.android.color)]) { SizeLabel(bytes: cleaner.outcome.freed, note: "cleaned") }
-            VStack(spacing: 8) {
-                Text(cleaner.outcome.left.isEmpty ? "All done" : "Mostly done").font(.system(size: 28, weight: .bold))
-                Text("You now have \(gb(cleaner.free)) free.").foregroundStyle(Theme.dim)
-                if !cleaner.outcome.left.isEmpty {
-                    Text("Not fully removed: \(cleaner.outcome.left.joined(separator: ", ")). Close apps that use these files and try again.")
-                        .foregroundStyle(Area.simulators.color).multilineTextAlignment(.center).frame(maxWidth: 440)
-                }
-            }
-            HStack(spacing: 14) {
-                Button("Scan again") { area = nil; Task { await cleaner.scan() } }.buttonStyle(SoftButton())
-                Button("Done") { go(nil) }.buttonStyle(MainButton()).keyboardShortcut(.defaultAction)
-            }
-        }
     }
 }
 
@@ -188,255 +306,162 @@ struct AreaPage: View {
     let clean: () -> Void
 
     var body: some View {
-        let picked = cleaner.sum(cleaner.selected(in: area))
+        let rows = cleaner.rows(in: area)
+        let safe = rows.filter(\.suggested), other = rows.filter { !$0.suggested }
+        let picked = cleaner.selected(in: area).sum
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 16) {
-                IconTile(icon: area.icon, color: area.color, side: 54)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(area.rawValue).font(.system(size: 28, weight: .bold))
-                    Text(area.about).foregroundStyle(Theme.dim)
-                }
-            }
-            .padding(.top, 44).padding(.bottom, 22)
-
-            if cleaner.rows(in: area).isEmpty {
-                Text("Nothing to clean here.").font(.title3).foregroundStyle(Theme.dim)
+            Text(area.rawValue).font(.system(size: 28, weight: .bold))
+                .padding(.leading, 68).frame(height: 52).padding(.top, 44).padding(.bottom, 14)
+            if rows.isEmpty {
+                Text(cleaner.phase == .scanning ? "Scanning" : "Nothing to clean").font(.title3).foregroundStyle(Theme.dim)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach($cleaner.rows) { $row in
-                            if row.area == area { RowCard(row: $row) }
-                        }
+                    VStack(alignment: .leading, spacing: 0) {
+                        group("Safe", safe, from: 0)
+                        group("Your choice", other, from: safe.count)
                     }
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 90)
+                }
+                .scrollIndicators(.never)
+            }
+        }
+        .padding(.horizontal, 32)
+        .overlay(alignment: .bottomTrailing) {
+            if picked > 0, cleaner.phase == .ready {
+                Button(action: clean) {
+                    Text("Clean \(gb(picked))").contentTransition(.numericText(value: Double(picked)))
+                }
+                .buttonStyle(MainButton()).keyboardShortcut(.defaultAction)
+                .padding(28)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
+
+    @ViewBuilder private func group(_ title: String, _ rows: [Row], from first: Int) -> some View {
+        if !rows.isEmpty {
+            Text(title).font(.callout.weight(.semibold)).foregroundStyle(Theme.dim)
+                .padding(.top, first == 0 ? 4 : 20).padding(.bottom, 4)
+            ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
+                if let index = cleaner.rows.firstIndex(where: { $0.id == row.id }) {
+                    RowView(row: row) { cleaner.rows[index].on.toggle() }
+                        .modifier(Arrive(index: first + i))
                 }
             }
-
-            HStack {
-                Text("Cleans only what you select in \(area.rawValue).").font(.callout).foregroundStyle(Theme.dim)
-                Spacer()
-                Button(picked > 0 ? "Clean \(gb(picked))" : "Nothing selected", action: clean)
-                    .buttonStyle(MainButton()).keyboardShortcut(.defaultAction).disabled(picked == 0)
-            }
-            .padding(.vertical, 20)
         }
-        .padding(.horizontal, 28)
     }
 }
 
-struct RowCard: View {
-    @Binding var row: Row
+// Rows come from the sidebar, one after another.
+struct Arrive: ViewModifier {
+    let index: Int
+    @State private var here = false
+    func body(content: Content) -> some View {
+        content.opacity(here ? 1 : 0).offset(x: here ? 0 : -36)
+            .onAppear { withAnimation(Theme.move.delay(0.06 + Double(min(index, 10)) * 0.03)) { here = true } }
+    }
+}
+
+struct RowView: View {
+    let row: Row
+    let toggle: () -> Void
     @State private var open = false
+    @State private var hover = false
 
     var body: some View {
+        // Say what happens at the moment it matters: when a risky row is selected.
+        let explain = open || (row.on && !row.suggested)
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 14) {
-                Button { row.on.toggle() } label: {
+            HStack(spacing: 8) {
+                Button {
+                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                    withAnimation(Theme.quick, toggle)
+                } label: {
                     HStack(spacing: 14) {
-                        Image(systemName: row.on ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 21)).foregroundStyle(row.on ? row.area.color : .white.opacity(0.4))
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 8) {
-                                Text(row.title).font(.body.weight(.semibold)).lineLimit(1)
-                                CareTag(care: row.care)
-                            }
-                            Text(row.note).font(.callout).foregroundStyle(Theme.dim)
-                                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                        }
+                        Check(on: row.on, color: row.area.color)
+                        Text(row.title).lineLimit(1)
+                        if row.erases { Text("Erases data").font(.callout).foregroundStyle(Area.simulators.color).fixedSize() }
                         Spacer(minLength: 12)
-                        Text(gb(row.bytes)).font(.system(.title3, design: .rounded).weight(.semibold)).monospacedDigit()
+                        Text(gb(row.bytes)).fontWeight(.semibold).monospacedDigit()
                     }
-                    .contentShape(Rectangle())
+                    .frame(height: 42).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(row.on ? .isSelected : [])
-
-                Button { open.toggle() } label: {
-                    Image(systemName: "chevron.down").rotationEffect(.degrees(open ? 180 : 0))
-                        .font(.callout.weight(.semibold)).frame(width: 26, height: 26).contentShape(Rectangle())
+                .buttonStyle(Press()).accessibilityAddTraits(row.on ? .isSelected : [])
+                Button { withAnimation(Theme.move) { open.toggle() } } label: {
+                    Image(systemName: "chevron.down").font(.caption.weight(.bold))
+                        .rotationEffect(.degrees(open ? 180 : 0)).frame(width: 30, height: 42).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).foregroundStyle(Theme.dim)
-                .opacity(row.paths.isEmpty ? 0 : 1).disabled(row.paths.isEmpty)
-                .help("Show the files").accessibilityLabel(open ? "Hide files" : "Show files")
+                .buttonStyle(Press()).foregroundStyle(Theme.dim).opacity(hover || open ? 1 : 0.35)
+                .accessibilityLabel(open ? "Hide details" : "Show details")
             }
-            if open { files }
+            if explain {
+                Text(row.note).font(.callout).foregroundStyle(Theme.dim).padding(.leading, 34).padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .offset(y: -10)))
+            }
+            if open, !row.paths.isEmpty { files.transition(.opacity.combined(with: .offset(y: -14))) }
         }
-        .padding(14)
-        .card(strong: row.on)
+        .font(.system(size: 15))
+        .padding(.leading, 10)
+        .background(.white.opacity(hover ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, -10)
+        .clipped()
+        .onHover { over in withAnimation(.easeOut(duration: 0.12)) { hover = over } }
     }
 
     private var files: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(row.paths.prefix(60), id: \.self) { path in
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(row.paths.prefix(40), id: \.self) { path in
                 Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) } label: {
-                    Label(path.replacingOccurrences(of: home, with: "~"), systemImage: "folder")
-                        .font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                    Text(path.replacingOccurrences(of: home, with: "~")).font(.callout).lineLimit(1).truncationMode(.middle)
                 }
-                .buttonStyle(.plain).foregroundStyle(Theme.dim).help("Show in Finder")
+                .buttonStyle(Press()).help("Show in Finder")
             }
-            if row.paths.count > 60 {
-                Text("and \(row.paths.count - 60) more").font(.caption).foregroundStyle(Theme.dim)
-            }
+            if row.paths.count > 40 { Text("\(row.paths.count - 40) more").font(.callout) }
         }
-        .padding(.top, 12).padding(.leading, 36)
+        .foregroundStyle(Theme.dim).padding(.leading, 34).padding(.bottom, 14)
     }
 }
 
-// MARK: - Pieces
+// MARK: - Controls
 
-enum Theme {
-    static let pink = Color(red: 1.00, green: 0.42, blue: 0.74)
-    static let dim = Color.white.opacity(0.68)
-}
-
-struct Backdrop: View {
-    let tint: Color
-    var body: some View {
-        ZStack {
-            LinearGradient(colors: [Color(red: 0.24, green: 0.13, blue: 0.43), Color(red: 0.09, green: 0.07, blue: 0.22)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-            RadialGradient(colors: [tint.opacity(0.30), .clear], center: .init(x: 0.62, y: 0.35), startRadius: 0, endRadius: 520)
-        }
-    }
-}
-
-// A ring filled with colored parts. The parts add up to 1 at most.
-struct Ring<Content: View>: View {
-    let parts: [(share: Double, color: Color)]
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        let shown = parts.filter { $0.share > 0.001 }
-        let gap = shown.count > 1 ? 0.006 : 0
-        ZStack {
-            Circle().fill(.white.opacity(0.05)).padding(24)
-            Circle().stroke(.white.opacity(0.10), lineWidth: 16)
-            ForEach(shown.indices, id: \.self) { i in
-                let start = shown[..<i].reduce(0) { $0 + $1.share }
-                Circle()
-                    .trim(from: start + gap / 2, to: max(start + shown[i].share - gap / 2, start + gap / 2 + 0.002))
-                    .stroke(shown[i].color, style: StrokeStyle(lineWidth: 16, lineCap: shown.count > 1 ? .butt : .round))
-                    .rotationEffect(.degrees(-90))
-            }
-            content
-        }
-        .frame(width: 232, height: 232)
-    }
-}
-
-struct SizeLabel: View {
-    let bytes: Int64
-    let note: String
-    var body: some View {
-        let words = gb(bytes).split(whereSeparator: \.isWhitespace)
-        VStack(spacing: 0) {
-            Text(bytes == 0 ? "0" : String(words.first ?? "")).font(.system(size: 50, weight: .bold, design: .rounded)).monospacedDigit()
-            Text("\(bytes == 0 ? "GB" : String(words.last ?? "")) \(note)").foregroundStyle(Theme.dim)
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-struct IconTile: View {
-    let icon: String
+// The tick draws itself.
+struct Check: View {
+    let on: Bool
     let color: Color
-    let side: CGFloat
     var body: some View {
-        Image(systemName: icon).font(.system(size: side * 0.46, weight: .semibold))
-            .foregroundStyle(Color(red: 0.12, green: 0.07, blue: 0.26))
-            .frame(width: side, height: side)
-            .background(color.gradient, in: RoundedRectangle(cornerRadius: side * 0.28, style: .continuous))
-            .accessibilityHidden(true)
-    }
-}
-
-struct SidebarItem: View {
-    let title: String, icon: String, color: Color, size: String?, on: Bool
-    let action: () -> Void
-    @State private var hover = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                IconTile(icon: icon, color: color, side: 26)
-                Text(title).fontWeight(on ? .semibold : .regular)
-                Spacer(minLength: 4)
-                if let size { Text(size).font(.caption).monospacedDigit().foregroundStyle(Theme.dim) }
+        ZStack {
+            Circle().strokeBorder(.white.opacity(on ? 0 : 0.4), lineWidth: 1.5)
+            Circle().fill(color).scaleEffect(on ? 1 : 0.2).opacity(on ? 1 : 0)
+            Path { p in
+                p.move(to: CGPoint(x: 5.5, y: 10.5))
+                p.addLine(to: CGPoint(x: 8.8, y: 13.6))
+                p.addLine(to: CGPoint(x: 14.5, y: 6.8))
             }
-            .padding(.horizontal, 8).frame(height: 38)
-            .background(.white.opacity(on ? 0.16 : hover ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .contentShape(Rectangle())
+            .trim(from: 0, to: on ? 1 : 0)
+            .stroke(Theme.night, style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
         }
-        .buttonStyle(.plain).onHover { hover = $0 }
-        .accessibilityAddTraits(on ? .isSelected : [])
+        .frame(width: 20, height: 20)
     }
 }
 
-struct AreaCard: View {
-    let area: Area
-    let rows: [Row]
-    let action: () -> Void
-    @State private var hover = false
-
-    var body: some View {
-        let picked = rows.filter(\.on).reduce(0) { $0 + $1.bytes }
-        let all = rows.reduce(0) { $0 + $1.bytes }
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8) {
-                IconTile(icon: area.icon, color: area.color, side: 30)
-                Text(area.rawValue).font(.callout.weight(.semibold))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(picked > 0 ? gb(picked) : "None").font(.system(.title3, design: .rounded).weight(.bold)).monospacedDigit()
-                    Text(all > 0 ? "of \(gb(all)) found" : "nothing found").font(.caption).foregroundStyle(Theme.dim)
-                }
-            }
-            .lineLimit(1).minimumScaleFactor(0.8)
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            .card(strong: hover)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).onHover { hover = $0 }
-        .help("Review \(area.rawValue)")
-    }
-}
-
-struct CareTag: View {
-    let care: Care
-    var body: some View {
-        let (text, color): (String, Color) = switch care {
-        case .safe: ("Safe", Area.android.color)
-        case .review: ("Your choice", Area.xcode.color)
-        case .erases: ("Erases data", Area.simulators.color)
-        }
-        Text(text).font(.caption.weight(.semibold)).foregroundStyle(color).fixedSize()
-            .padding(.horizontal, 7).padding(.vertical, 2)
-            .background(color.opacity(0.16), in: Capsule())
+struct Press: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.scaleEffect(configuration.isPressed ? 0.97 : 1).opacity(configuration.isPressed ? 0.7 : 1)
+            .animation(Theme.quick, value: configuration.isPressed)
     }
 }
 
 struct MainButton: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
+    @State private var hover = false
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.title3.weight(.semibold)).monospacedDigit()
-            .foregroundStyle(Color(red: 0.16, green: 0.05, blue: 0.24))
-            .padding(.horizontal, 28).frame(height: 46)
-            .background(LinearGradient(colors: [Color(red: 1, green: 0.66, blue: 0.84), Theme.pink], startPoint: .top, endPoint: .bottom), in: Capsule())
-            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.35)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
-    }
-}
-
-struct SoftButton: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.body.weight(.medium))
-            .padding(.horizontal, 20).frame(height: 46)
-            .background(.white.opacity(configuration.isPressed ? 0.22 : 0.12), in: Capsule())
-    }
-}
-
-extension View {
-    func card(strong: Bool = false) -> some View {
-        background(.white.opacity(strong ? 0.13 : 0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        configuration.label.font(.title3.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.night)
+            .padding(.horizontal, 34).frame(height: 46)
+            .background(Theme.pink, in: Capsule())
+            .brightness(hover ? 0.06 : 0)
+            .scaleEffect(configuration.isPressed ? 0.94 : hover ? 1.03 : 1)
+            .animation(Theme.quick, value: configuration.isPressed)
+            .animation(Theme.quick, value: hover)
+            .onHover { hover = $0 }
     }
 }

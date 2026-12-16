@@ -2,31 +2,28 @@ import SwiftUI
 
 enum Phase { case idle, scanning, ready, cleaning, done }
 
-// What the last clean really did.
-struct Outcome {
-    var freed: Int64 = 0
-    var left: [String] = []   // titles that could not be fully removed
-}
-
 @MainActor
 final class Cleaner: ObservableObject {
     @Published var phase = Phase.idle
+    @Published var area: Area?           // nil is the Smart Clean page
     @Published var rows: [Row] = []
     @Published var progress = 0.0        // 0...1, for the scan or the clean
     @Published var current = ""          // title of the row being cleaned
     @Published var free: Int64 = 0
     @Published var total: Int64 = 0
-    @Published var outcome = Outcome()
+    @Published var batch: [Row] = []     // what the last clean was asked to remove
+    @Published var freed: Int64 = 0      // what it really removed
+    @Published var left: [String] = []   // titles that could not be fully removed
 
-    // Selected rows on one page. nil is the Smart Clean page, which covers everything.
+    func rows(in area: Area) -> [Row] { rows.filter { $0.area == area } }
+
+    // Selected rows on one page. nil covers everything.
     func selected(in area: Area?) -> [Row] { rows.filter { $0.on && (area == nil || $0.area == area) } }
-
-    func rows(in section: Area) -> [Row] { rows.filter { $0.area == section } }
-    func sum(_ rows: [Row]) -> Int64 { rows.reduce(0) { $0 + $1.bytes } }
 
     func scan() async {
         guard phase != .scanning, phase != .cleaning else { return }
         phase = .scanning
+        area = nil
         rows = []
         progress = 0
         refreshDisk()
@@ -34,11 +31,13 @@ final class Cleaner: ObservableObject {
         await withTaskGroup(of: [Row].self) { group in
             for (i, scanner) in scanners.enumerated() {
                 group.addTask {
-                    scanner().enumerated().map { j, row in
-                        var row = row
-                        row.order = i * 100 + j
-                        row.suggested = row.on
-                        return row
+                    await offMain {
+                        scanner().enumerated().map { j, row in
+                            var row = row
+                            row.order = i * 100 + j
+                            row.suggested = row.on
+                            return row
+                        }
                     }
                 }
             }
@@ -51,35 +50,57 @@ final class Cleaner: ObservableObject {
         phase = .ready
     }
 
-    func clean(_ area: Area?) async {
+    func clean() async {
         let work = selected(in: area)
         guard phase == .ready, !work.isEmpty else { return }
-        phase = .cleaning
+        batch = work
+        freed = 0
+        left = []
         progress = 0
-        outcome = Outcome()
-        let all = max(sum(work), 1)
-        var done: Int64 = 0
+        area = nil
+        phase = .cleaning
+        let all = Double(max(work.sum, 1))
+        var done = 0.0
         for row in work {
             current = row.title
-            // Measure again afterwards, so the result shows what is really gone.
-            let left = await Task.detached { () -> Int64 in
-                row.clean()
-                return row.paths.isEmpty ? 0 : size(row.paths)
-            }.value
-            outcome.freed += max(row.bytes - left, 0)
-            if left > row.bytes / 10 {
-                outcome.left.append(row.title)
-            } else {
-                rows.removeAll { $0.id == row.id }
-            }
-            done += row.bytes
-            progress = Double(done) / Double(all)
+            let start = done, share = Double(row.bytes) / all
+            await remove(row) { self.progress = start + share * $0 }
+            // Measure again, so the result shows what is really gone.
+            let rest = row.paths.isEmpty ? 0 : await offMain { size(row.paths) }
+            freed += max(row.bytes - rest, 0)
+            if rest > row.bytes / 10 { left.append(row.title) } else { rows.removeAll { $0.id == row.id } }
+            done += share
+            progress = done
         }
         refreshDisk()
         phase = .done
     }
 
-    func showResults() { if phase == .done { phase = .ready } }
+    // Deletes several folders at a time and reports how far it is.
+    private func remove(_ row: Row, step: @escaping (Double) -> Void) async {
+        guard let before = row.before else { return await offMain(row.clean) }
+        await offMain(before)
+        var waiting = row.paths[...]
+        var finished = 0
+        await withTaskGroup(of: Void.self) { group in
+            func next() {
+                guard let path = waiting.popFirst() else { return }
+                group.addTask { await offMain { deletePaths([path]) } }
+            }
+            for _ in 0..<6 { next() }
+            for await _ in group {
+                finished += 1
+                step(Double(finished) / Double(row.paths.count))
+                next()
+            }
+        }
+    }
+
+    func go(_ to: Area?) {
+        guard phase != .cleaning else { return }
+        area = to
+        if phase == .done { phase = .ready }
+    }
 
     func refreshDisk() {
         let values = try? URL(fileURLWithPath: home).resourceValues(
@@ -89,7 +110,14 @@ final class Cleaner: ObservableObject {
     }
 }
 
-// MARK: - Pages and labels
+// The work blocks on other programs, so it must stay off Swift's own small thread pool.
+func offMain<T>(_ work: @escaping () -> T) async -> T {
+    await withCheckedContinuation { done in
+        DispatchQueue.global(qos: .userInitiated).async { done.resume(returning: work()) }
+    }
+}
+
+// MARK: - Categories
 
 enum Area: String, CaseIterable, Identifiable {
     case projects = "Projects", android = "Android", xcode = "Xcode", simulators = "Simulators", system = "System"
@@ -106,16 +134,6 @@ enum Area: String, CaseIterable, Identifiable {
         }
     }
 
-    var about: String {
-        switch self {
-        case .projects: "Build files and packages from your Flutter, Android, Rust and Swift projects."
-        case .android: "Gradle versions and caches, NDKs and emulator images."
-        case .xcode: "Build cache, iPhone debug files and leftovers from old runs."
-        case .simulators: "iOS versions, and the apps and data inside each simulator."
-        case .system: "App caches, Homebrew downloads and the Trash."
-        }
-    }
-
     var color: Color {
         switch self {
         case .projects: Color(red: 1.00, green: 0.45, blue: 0.62)
@@ -127,8 +145,6 @@ enum Area: String, CaseIterable, Identifiable {
     }
 }
 
-enum Care { case safe, review, erases }
-
 extension Row {
     var area: Area {
         func any(_ prefixes: String...) -> Bool { prefixes.contains(where: id.hasPrefix) }
@@ -139,8 +155,9 @@ extension Row {
         return .system
     }
 
-    var care: Care {
-        if id.hasPrefix("sim-") || id == "trash" { return .erases }
-        return suggested ? .safe : .review
-    }
+    var erases: Bool { id.hasPrefix("sim-") || id == "trash" }
+}
+
+extension [Row] {
+    var sum: Int64 { reduce(0) { $0 + $1.bytes } }
 }

@@ -19,14 +19,15 @@ func isStale(_ path: String, days: Int) -> Bool {
 // MARK: - Project build output
 
 func buildRows() -> [Row] {
-    let projects = findProjects().map { buildOutput(of: $0) }.filter { !$0.isEmpty }
-    let old = projects.filter { $0.allSatisfy { isStale($0, days: projectDays) } }
-    let used = projects.filter { !old.contains($0) }
+    let projects = parallel(findProjects(), buildOutput).filter { !$0.isEmpty }
+    let stale = parallel(projects) { $0.allSatisfy { isStale($0, days: projectDays) } }
+    let old = zip(projects, stale).filter(\.1).map(\.0)
+    let used = zip(projects, stale).filter { !$0.1 }.map(\.0)
     return pathRow("build-old", "Old build files (\(old.count) projects)",
-                   "Flutter, Android, Rust and Swift projects not built for \(projectDays) days. APK, AAB and IPA outputs are kept.",
+                   "Not built for \(projectDays) days. Your APK, AAB and IPA files stay.",
                    on: true, auto: true, old.flatMap { $0 })
         + pathRow("build-used", "Build files in use (\(used.count) projects)",
-                  "Projects built in the last \(projectDays) days. The next build is slow once.",
+                  "The next build is slow once.",
                   on: false, used.flatMap { $0 })
 }
 
@@ -37,9 +38,23 @@ func findProjects() -> [String] {
                  "SourcePackages", ".gradle", ".venv"]
     let markers = ["pubspec.yaml", "Cargo.toml", "Package.swift", "build.gradle", "build.gradle.kts"]
     func names(_ all: [String]) -> [String] { Array(all.map { ["-name", $0] }.joined(separator: ["-o"])) }
-    let out = sh(["/usr/bin/find"] + projectRoots + ["-type", "d", "("] + names(prune) + [")", "-prune", "-o",
-                  "-type", "f", "("] + names(markers) + [")", "-print"])
-    let dirs = Set(out.split(separator: "\n").map { (String($0) as NSString).deletingLastPathComponent })
+    // Split the search three folders deep so all cores can share it.
+    var level = projectRoots, dirs = Set<String>()
+    for _ in 0..<3 {
+        let inside = parallel(level) { dir in
+            children(dir).filter { path in
+                !prune.contains((path as NSString).lastPathComponent)
+                    && (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            }
+        }
+        dirs.formUnion(level.filter { dir in markers.contains { exists(dir + "/" + $0) } })
+        level = inside.flatMap { $0 }
+    }
+    let out = parallel(level) { dir in
+        sh(["/usr/bin/find", dir, "-type", "d", "("] + names(prune) + [")", "-prune", "-o",
+            "-type", "f", "("] + names(markers) + [")", "-print"])
+    }.joined()
+    dirs.formUnion(out.split(separator: "\n").map { (String($0) as NSString).deletingLastPathComponent })
     return dirs.filter { !isInFlutterSDK($0) }.sorted()
 }
 
@@ -93,7 +108,8 @@ func buildOutput(of project: String) -> [String] {
 
     found = Array(Set(found)).filter(exists).sorted()
     guard !found.isEmpty else { return [] }
-    // Leave anything that is committed to git.
+    // Leave anything that is committed to git. Usually nothing is, so ask about all of it first.
+    if run(["/usr/bin/git", "-C", project, "ls-files", "--"] + found).out.isEmpty { return found }
     return found.filter { run(["/usr/bin/git", "-C", project, "ls-files", "--", $0]).out.isEmpty }
 }
 
@@ -106,11 +122,11 @@ func gradleOutput(_ build: String) -> [String] {
 
 func derivedRows() -> [Row] {
     let all = children(dev + "/Xcode/DerivedData")
-    let old = all.filter { isStale($0, days: projectDays) }
+    let old = zip(all, parallel(all) { isStale($0, days: projectDays) }).filter(\.1).map(\.0)
     return pathRow("derived-old", "Old Xcode build cache",
-                   "DerivedData not used for \(projectDays) days.", on: true, auto: true, old)
+                   "Not used for \(projectDays) days.", on: true, auto: true, old)
         + pathRow("derived-used", "Xcode build cache in use",
-                  "DerivedData. The next build is slow once.", on: false, all.filter { !old.contains($0) })
+                  "The next build is slow once.", on: false, all.filter { !old.contains($0) })
 }
 
 // Flutter and Xcode leave these behind when a run or an upload ends badly.
@@ -121,7 +137,7 @@ func tempRow() -> [Row] {
         return (prefixes.contains(where: name.hasPrefix) || name.hasSuffix(".xcdistributionlogs"))
             && isStale(path, days: 2)
     }
-    return pathRow("temp", "Flutter and Xcode leftovers", "Temporary files from old runs and uploads.",
+    return pathRow("temp", "Flutter and Xcode leftovers", "Left by old runs and uploads.",
                    on: true, auto: true, old)
 }
 
@@ -129,7 +145,7 @@ func tempRow() -> [Row] {
 func oldStyleRuntimeRows() -> [Row] {
     children(dev + "/CoreSimulator/Profiles/Runtimes").filter { $0.hasSuffix(".simruntime") }.flatMap {
         pathRow("runtime-" + $0, (($0 as NSString).lastPathComponent as NSString).deletingPathExtension + " simulator system",
-                "Delete only if you don't test on this version.", on: false, [$0])
+                "Only if you don't test on this version.", on: false, [$0])
     }
 }
 
@@ -142,8 +158,8 @@ func simulatorDataRows() -> [Row] {
         let bytes = size([dev + "/CoreSimulator/Devices/" + id])
         guard bytes > 1 << 30 else { return nil }
         let last = (d["lastBootedAt"] as? String)?.prefix(10) ?? "never"
-        return Row(id: "sim-" + id, title: "Simulator data: \(name)",
-                   note: "Last opened \(last). Erases its apps and logins. The simulator stays.",
+        return Row(id: "sim-" + id, title: name,
+                   note: "Last opened \(last). Deletes its apps and logins.",
                    bytes: bytes, on: false, clean: { sh(["/usr/bin/xcrun", "simctl", "erase", id]) },
                    paths: [dev + "/CoreSimulator/Devices/" + id])
     }.sorted { $0.bytes > $1.bytes }
@@ -157,7 +173,7 @@ func gradleRows() -> [Row] {
     func version(_ path: String) -> String { (path as NSString).lastPathComponent }
 
     let versions = caches.filter { version($0).range(of: #"^\d+\.\d"#, options: .regularExpression) != nil }
-    let oldVersions = versions.filter { isStale($0, days: cacheDays) }
+    let oldVersions = zip(versions, parallel(versions) { isStale($0, days: cacheDays) }).filter(\.1).map(\.0)
     let usedNames = Set(versions.filter { !oldVersions.contains($0) }.map(version))
     // gradle-8.14-all belongs to caches/8.14. A fresh download is kept too.
     let oldDists = dists.filter { path in
@@ -168,9 +184,9 @@ func gradleRows() -> [Row] {
     }
     let old = oldVersions + oldDists
     return pathRow("gradle-old", "Old Gradle versions (\(Set(oldVersions.map(version)).count))",
-                   "Not used for \(cacheDays) days. Downloaded again if a project needs one.", on: true, auto: true, old)
+                   "Not used for \(cacheDays) days.", on: true, auto: true, old)
         + pathRow("gradle-used", "Gradle cache in use",
-                  "Stops Gradle. The next Android build downloads again and is slow once.", on: false,
+                  "Stops running builds. The next one downloads everything again.", on: false,
                   (caches + dists).filter { !old.contains($0) },
                   before: { sh(["/usr/bin/pkill", "-f", "GradleDaemon"]) })
 }
@@ -191,13 +207,13 @@ func systemImageRow() -> [Row] {
     let unused = images.filter { path in !used.contains { path.hasSuffix("/" + $0) } }
     let names = Set(unused.compactMap { $0.components(separatedBy: "/system-images/").last?.split(separator: "/").first })
     return pathRow("images", "Android images without an emulator",
-                   names.sorted().joined(separator: ", ") + ". Download again in SDK Manager.", on: false, unused)
+                   names.sorted().joined(separator: ", "), on: false, unused)
 }
 
 // MARK: - Other
 
 func trashRow() -> [Row] {
-    pathRow("trash", "Trash", "Deleted for good.", on: false, children(home + "/.Trash"))
+    pathRow("trash", "Trash", "Gone for good.", on: false, children(home + "/.Trash"))
 }
 
 func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }

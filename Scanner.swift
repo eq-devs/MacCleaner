@@ -12,6 +12,7 @@ struct Row: Identifiable {
     var suggested = false       // selected by default
     var auto = false            // safe for the daily clean
     var paths: [String] = []
+    var before: (() -> Void)?   // set when cleaning is just deleting `paths`
 }
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -30,36 +31,36 @@ let scanners: [() -> [Row]] = autoScanners + [
     simulatorDataRows,
     unavailableSimRow,
     {
-        pathRow("devicesupport", "iPhone debug files", "iOS DeviceSupport. Xcode remakes them when you plug in an iPhone (a few minutes).",
+        pathRow("devicesupport", "iPhone debug files", "Xcode makes them again when you plug in an iPhone.",
                 on: false, children(dev + "/Xcode/iOS DeviceSupport"))
     },
     {
-        pathRow("xctest", "Xcode test simulator copies", "XCTestDevices.",
+        pathRow("xctest", "Xcode test simulator copies", "Xcode makes them again.",
                 on: true, children(dev + "/XCTestDevices"))
     },
     oldNdkRow,
     {
-        pathRow("dartserver", "Dart analysis cache", "~/.dartServer. Close your IDE first.",
+        pathRow("dartserver", "Dart analysis cache", "Close your editor first.",
                 on: true, [home + "/.dartServer"])
     },
     {
-        pathRow("pub", "Flutter package cache", "~/.pub-cache. The next pub get downloads again. Global tools are kept.",
+        pathRow("pub", "Flutter package cache", "The next pub get downloads them again.",
                 on: false, ["hosted", "git", "hosted-hashes"].map { home + "/.pub-cache/" + $0 })
     },
     {
-        pathRow("pods", "Old CocoaPods specs and cache", "Your Podfiles use the CDN, so the old specs repo is unused.",
+        pathRow("pods", "Old CocoaPods files", "Downloaded again when needed.",
                 on: true, [home + "/.cocoapods/repos/cocoapods", home + "/Library/Caches/CocoaPods"])
     },
     {
-        pathRow("shorebird", "Shorebird Flutter copies", "Shorebird downloads only the one it needs next time.",
+        pathRow("shorebird", "Shorebird Flutter copies", "Shorebird downloads the one it needs.",
                 on: false, [home + "/.shorebird/bin/cache/flutter", home + "/.shorebird/bin/cache/previews"])
     },
     {
-        pathRow("avd", "Android emulator snapshots", "The next start is a cold boot. Emulator data is kept.",
+        pathRow("avd", "Android emulator snapshots", "The next start is slower. Emulator data stays.",
                 on: true, children(home + "/.android/avd").filter { $0.hasSuffix(".avd") }.map { $0 + "/snapshots" })
     },
     {
-        pathRow("caches", "App caches", "~/Library/Caches. Apps rebuild them. Close Chrome and other apps first.",
+        pathRow("caches", "App caches", "Close your other apps first.",
                 on: false, children(home + "/Library/Caches").filter { !$0.hasSuffix("/CocoaPods") })
     },
     brewRow,
@@ -76,7 +77,7 @@ func runtimeRows() -> [Row] {
         let platform = (r["runtimeIdentifier"] as? String)?
             .components(separatedBy: ".").last?.components(separatedBy: "-").first ?? "iOS"
         return Row(id: "runtime-" + id, title: "\(platform) \(version) simulator system",
-                   note: "Delete only if you don't test on this version.",
+                   note: "Only if you don't test on this version.",
                    bytes: (r["sizeBytes"] as? NSNumber)?.int64Value ?? 0, on: false,
                    clean: { sh(["/usr/bin/xcrun", "simctl", "runtime", "delete", id]) })
     }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
@@ -110,7 +111,7 @@ func brewRow() -> [Row] {
     let text = out[match].dropFirst("approximately ".count)
     let unit = Double(text.hasSuffix("GB") ? 1 << 30 : text.hasSuffix("MB") ? 1 << 20 : 1 << 10)
     let bytes = Int64((Double(text.dropLast(2)) ?? 0) * unit)
-    return [Row(id: "brew", title: "Homebrew old versions and downloads", note: "brew cleanup.",
+    return [Row(id: "brew", title: "Old Homebrew files", note: "Old versions and downloads.",
                 bytes: bytes, on: true, clean: { sh([brew, "cleanup", "--prune=all"]) })]
 }
 
@@ -120,8 +121,8 @@ func pathRow(_ id: String, _ title: String, _ note: String, on: Bool, auto: Bool
              before: @escaping () -> Void = {}) -> [Row] {
     let bytes = size(paths)
     guard bytes > 1 << 20 else { return [] }
-    return [Row(id: id, title: title, note: note, bytes: bytes, on: on, clean: { before(); remove(paths) },
-                auto: auto, paths: paths)]
+    return [Row(id: id, title: title, note: note, bytes: bytes, on: on, clean: { before(); deletePaths(paths) },
+                auto: auto, paths: paths, before: before)]
 }
 
 func children(_ dir: String) -> [String] {
@@ -132,14 +133,30 @@ func children(_ dir: String) -> [String] {
 func size(_ paths: [String]) -> Int64 {
     let existing = paths.filter { FileManager.default.fileExists(atPath: $0) }
     guard !existing.isEmpty else { return 0 }
-    let total = sh(["/usr/bin/du", "-sck"] + existing).split(separator: "\n").last ?? ""
-    return (Int64(total.split(separator: "\t").first ?? "") ?? 0) * 1024
+    // A few at a time is much faster than one after another.
+    let chunk = max(1, (existing.count + 15) / 16)
+    let groups = stride(from: 0, to: existing.count, by: chunk).map { Array(existing[$0..<min($0 + chunk, existing.count)]) }
+    return parallel(groups) { group in
+        let total = sh(["/usr/bin/du", "-sck"] + group).split(separator: "\n").last ?? ""
+        return (Int64(total.split(separator: "\t").first ?? "") ?? 0) * 1024
+    }.reduce(0, +)
 }
 
 // Only ever deletes inside the home folder and this user's temp folder.
-func remove(_ paths: [String]) {
+func deletePaths(_ paths: [String]) {
     let safe = paths.filter { ($0.hasPrefix(home + "/") || $0.hasPrefix(temp + "/")) && !$0.contains("/../") }
     if !safe.isEmpty { sh(["/bin/rm", "-rf", "--"] + safe) }
+}
+
+// Like map, but on all cores. Keeps the order.
+func parallel<T, R>(_ items: [T], _ work: (T) -> R) -> [R] {
+    var results = [R?](repeating: nil, count: items.count)
+    let lock = NSLock()
+    DispatchQueue.concurrentPerform(iterations: items.count) { i in
+        let r = work(items[i])
+        lock.withLock { results[i] = r }
+    }
+    return results.map { $0! }
 }
 
 func json(_ args: [String]) -> Any? {
